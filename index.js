@@ -222,6 +222,89 @@ async function searchSource(source, query, match, cfg) {
     : searchNative(source, query, match, cfg);
 }
 
+// --------------------------------------------- native full-document read
+
+// Native WeKnora has no "read whole document by id" endpoint, but it does expose
+// paginated chunks. Mirror the federation proxy: page through every chunk,
+// verify the envelope, sort by chunk_index and concatenate text-type chunks.
+async function fetchNativeChunks(source, knowledgeId, page, timeoutMs) {
+  const root = nativeRoot(source.baseUrl);
+  const body = await fetchJson(
+    `${root}/chunks/${encodeURIComponent(knowledgeId)}?page=${page}&page_size=100`,
+    { headers: { 'X-API-Key': source.apiKey } },
+    timeoutMs,
+  );
+  const data = Array.isArray(body.data) ? body.data : [];
+  const total = body.total;
+  if (!Number.isInteger(total) || total < 0) throw new Error('invalid_chunk_envelope: total');
+  if (Number(body.page) !== page || Number(body.page_size) !== 100) throw new Error('invalid_chunk_envelope: page');
+  return { data, total };
+}
+
+async function readNativeDocument(source, knowledgeId, offset, maxChars, cfg) {
+  const timeout = source.timeoutMs ?? Math.max(cfg.requestTimeoutMs, 30000);
+  const chunks = [];
+  const seen = new Set();
+  let page = 1;
+  let expected = null;
+  while (true) {
+    const { data, total } = await fetchNativeChunks(source, knowledgeId, page, timeout);
+    if (expected === null) {
+      expected = total;
+      if (expected > 100000) throw new Error('document_too_large');
+    } else if (expected !== total) {
+      throw new Error('document_changed_during_read');
+    }
+    if (!data.length && chunks.length < expected) throw new Error('incomplete_chunk_pagination');
+    for (const chunk of data) {
+      const id = String(chunk.id ?? '');
+      if (!id || seen.has(id)) throw new Error('duplicate_chunk_page');
+      seen.add(id);
+      if (chunk.knowledge_id && String(chunk.knowledge_id) !== knowledgeId) {
+        throw new Error('scope_mismatch');
+      }
+      chunks.push(chunk);
+    }
+    if (chunks.length >= expected) {
+      if (chunks.length !== expected) throw new Error('invalid_chunk_total');
+      break;
+    }
+    page += 1;
+  }
+  chunks.sort((a, b) => {
+    const ai = Number(a.chunk_index);
+    const bi = Number(b.chunk_index);
+    if (!Number.isInteger(ai) || ai < 0 || !Number.isInteger(bi) || bi < 0) {
+      throw new Error('invalid_chunk_index');
+    }
+    return ai - bi;
+  });
+  const paragraphs = [];
+  let length = 0;
+  for (const chunk of chunks) {
+    const kind = chunk.chunk_type ?? chunk.type ?? 'text';
+    if (!['text', 'paragraph', 'content'].includes(kind)) continue;
+    const value = [chunk.text, chunk.paragraph, chunk.content]
+      .find((v) => typeof v === 'string' && v.length > 0);
+    if (!value) continue;
+    length += value.length + 1;
+    if (length > 10000000) throw new Error('document_too_large');
+    paragraphs.push(value);
+  }
+  const full = paragraphs.join('\n');
+  const start = Math.min(offset, full.length);
+  const end = Math.min(full.length, start + maxChars);
+  return {
+    knowledge_id: knowledgeId,
+    total_chars: full.length,
+    content: full.slice(start, end),
+    offset: start,
+    max_chars: maxChars,
+    truncated: end < full.length,
+    ...(end < full.length ? { next_offset: end } : {}),
+  };
+}
+
 function formatBlock(groups) {
   const lines = [
     MARK + ' 回答前系统自动检索到的资料片段。硬性规则：',
@@ -458,7 +541,7 @@ function createTools(cfg) {
 
   definitions.push(mk(
     'read_document',
-    'Read one knowledge document in full by knowledge_id, as returned by weknora_hub_search. Federation sources support offset paging; native sources answer with guidance instead of body text — for those, re-run weknora_hub_search with a larger match_count.',
+    'Read one knowledge document in full by knowledge_id, as returned by weknora_hub_search. Every source type returns the body text: federation reads through the federated proxy, native reads by paging the document chunks and concatenating them. Long documents continue with offset set to the returned next_offset.',
     {
       type: 'object',
       properties: {
@@ -475,29 +558,47 @@ function createTools(cfg) {
       schema: {
         type: 'object',
         properties: {
-          source: { type: 'string' }, content: { type: 'string' }, truncated: { type: 'boolean' }, next_offset: { type: 'integer' },
+          source: { type: 'string' }, knowledge_id: { type: 'string' }, content: { type: 'string' },
+          truncated: { type: 'boolean' }, next_offset: { type: 'integer' },
+          total_chars: { type: 'integer' }, offset: { type: 'integer' }, max_chars: { type: 'integer' },
         },
-        required: ['source', 'content', 'truncated'],
+        required: ['source', 'knowledge_id', 'content', 'truncated', 'total_chars', 'offset', 'max_chars'],
         additionalProperties: false,
       },
     },
     async (args) => {
       const source = cfg.sources.find((s) => s.id === args.source);
       if (!source) throw new Error(`unknown source "${args.source}"`);
-      if (source.type !== 'federation') {
-        return { source: source.id, content: '该源为 native 类型，暂不支持按 knowledge_id 读取正文；请用 weknora_hub_search 提高 match_count 获取更多片段。', truncated: false };
+      const offset = Math.max(0, Number(args.offset ?? 0));
+      const maxChars = Math.min(40000, Math.max(1000, Number(args.max_chars ?? 20000)));
+      if (source.type === 'federation') {
+        const body = await fetchJson(`${source.baseUrl}/read_document`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${source.apiKey}` },
+          body: JSON.stringify({
+            knowledge_id: args.knowledge_id,
+            ...(args.tenant_id === undefined ? {} : { tenant_id: args.tenant_id }),
+            offset,
+            max_chars: maxChars,
+          }),
+        }, source.timeoutMs ?? Math.max(cfg.requestTimeoutMs, 30000));
+        // The federated proxy wraps the payload in `data`; tolerate an
+        // unwrapped body as well so both envelope shapes read the same.
+        const doc = body.data ?? body;
+        const content = String(doc.content ?? '');
+        return {
+          source: source.id,
+          knowledge_id: String(args.knowledge_id),
+          content,
+          truncated: Boolean(doc.truncated),
+          total_chars: Number(doc.total_chars ?? content.length),
+          offset: Number(doc.offset ?? offset),
+          max_chars: Number(doc.max_chars ?? maxChars),
+          ...(doc.next_offset === undefined ? {} : { next_offset: doc.next_offset }),
+        };
       }
-      const body = await fetchJson(`${source.baseUrl}/read_document`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${source.apiKey}` },
-        body: JSON.stringify({
-          knowledge_id: args.knowledge_id,
-          ...(args.tenant_id === undefined ? {} : { tenant_id: args.tenant_id }),
-          ...(args.offset === undefined ? {} : { offset: args.offset }),
-          ...(args.max_chars === undefined ? {} : { max_chars: args.max_chars }),
-        }),
-      }, source.timeoutMs ?? Math.max(cfg.requestTimeoutMs, 30000));
-      return { source: source.id, content: String(body.content ?? ''), truncated: Boolean(body.truncated), ...(body.next_offset === undefined ? {} : { next_offset: body.next_offset }) };
+      const doc = await readNativeDocument(source, String(args.knowledge_id), offset, maxChars, cfg);
+      return { source: source.id, ...doc };
     },
   ));
 
@@ -568,7 +669,7 @@ export function apply(ctx, config) {
           '## 知识库（WeKnora）',
           `本会话接入了团队知识库，源：${cfg.sources.map((s) => `${s.id}${s.writable ? '（可写）' : '（只读）'}`).join('、')}。`,
           '- 回答涉及本项目历史、既有决策、内部文档、操作手册、排障经验或领域事实的问题前，先用 `weknora_hub_search` 检索；对话里出现的「【知识库自动检索结果】」只是首轮自动检索，不够时自己换词再搜。',
-          '- 需要整篇正文时用 `weknora_hub_read_document`（联邦源才支持按 knowledge_id 读全文）。',
+          '- 需要整篇正文时用 `weknora_hub_read_document` 按 knowledge_id 读全文（各源均支持；长文档用返回的 next_offset 作 offset 翻页）。',
           writable.length ? '- 值得长期留存的结论用 `weknora_hub_create_note` 写回；`knowledge_base_id` 必须取自 `weknora_hub_list_sources` 的 `knowledge_bases[].id`，不得编造。' : '',
           '- 引用知识库内容时按检索块要求单列「来源：」。',
         ].filter(Boolean).join('\n'),
